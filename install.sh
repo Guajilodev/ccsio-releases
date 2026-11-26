@@ -57,6 +57,9 @@ E_VERSION=15   # the channel does not offer that version
 E_MANIFEST=16  # not a ccsio release manifest
 E_PRINCIPAL=17 # the trust list names no key for our principal
 E_SHADOW=18    # a different ccsio wins the name on PATH
+E_NOTROOT=19   # --uninstall was pointed at something this installer did not create
+E_LEFTOVER=20  # the installation went, but the root still holds what it did not write
+E_REPORTS=21   # the build in the artifact does not report the version the manifest declares
 
 # The trust region below is bounded by two marker lines: this prefix plus "begin", and
 # this prefix plus "end". The prefix is spelled once, here, so that each marker line
@@ -94,6 +97,8 @@ CCSIO_TRUST_LIST
 WORK=""
 OPT_VERSION=""
 OPT_LIST=0
+OPT_UNINSTALL=0
+OPT_DIRS_EMPTY=''
 ROOT=""
 BIN_DIR=""
 CHANNEL=""
@@ -131,6 +136,7 @@ token: the channel serves artifacts only, and this script verifies them before i
 
 Usage:
   ./install.sh [--version <x>] [--list] [--root <dir>] [--bin-dir <dir>] [--help]
+  ./install.sh --uninstall [--root <dir>] [--bin-dir <dir>] [--help]
 
 What is verified before anything is written:
   signature   manifest.json carries a signature for the '$NAMESPACE' namespace made by a
@@ -150,8 +156,11 @@ What is verified before anything is written:
               manifest declares, with sha256sum (or shasum -a 256)
   archive     the tarball holds paths that stay inside its own directory, and exactly one
               '$PROGRAM' binary
+  the build   running the '$PROGRAM' in that tarball answers with the version the manifest
+              declares; the signature says which bytes the channel published, and this says
+              the published build is the version it claims (see exit 21)
   the name    once it is written, the first $PROGRAM on your PATH is the file this run
-              installed; see exit 18
+              installed, and running it answers with that version; see exit 18
 
 Where it writes, and nowhere else:
   <root>/versions/<version>/$PROGRAM   one directory per version, side by side
@@ -166,6 +175,9 @@ no arguments and no privileges.
 Options:
   --version <x>   install x rather than the version the channel offers as current
   --list          print what the channel offers, and install nothing
+  --uninstall     remove the installation under <root> and the symlink in <bin-dir>, and
+                  nothing else: it reads no channel, needs no tool, and never touches your
+                  configuration (see exit 19 and 20)
   --root <dir>    install root (default \$HOME/.ccsio, or CCSIO_ROOT)
   --bin-dir <dir> where the name on PATH goes (default \$HOME/.local/bin, CCSIO_BIN_DIR)
   -h, --help      this text
@@ -189,7 +201,10 @@ Exit codes:
   7 signed by an untrusted key            15  that version is not offered
   8 manifest altered after signing        16  malformed manifest
                                           17  no key for our principal
-                                          18  another ccsio wins the name on PATH
+                                          18  the name does not reach this build
+                                          19  not a ccsio installation to remove
+                                          20  removed, but something it did not write is left
+                                          21  the build is not the version it claims
 
   5 is left without an anchor in either of two ways: this copy of install.sh carries an
   empty embedded trust list (the committed script, read from a source tree, verifies no
@@ -197,10 +212,27 @@ Exit codes:
 
   14 is about the file in the bin directory: a $PROGRAM already there that is not our
   launcher is refused and left alone. 18 is about the name: the install is complete on
-  disk, but the first $PROGRAM your PATH reaches is not the build this run installed,
-  whether somebody else's file or a launcher pinned to an older version. The message
-  prints its full path, what it answers to --version, and the command that fixes it.
-  install.sh will not delete or overwrite that file; it names it.
+  disk, but running the first $PROGRAM your PATH reaches does not answer with the version
+  this run installed — somebody else's file wins the name, or a launcher was pinned or
+  written by hand to reach another build. The message prints its full path, what it answers
+  to --version, and the command that fixes it. install.sh will not delete or overwrite that
+  file; it names it.
+
+  21 is about the artifact itself, and happens before anything is written: the verified
+  manifest declares a version, and the $PROGRAM inside the artifact the manifest names does
+  not answer with it, so the bytes are not the build the channel says they are. Nothing is
+  installed. The signature cannot catch this one on its own: it covers the manifest, and the
+  sha256 covers these bytes — neither is a claim about what the build reports.
+
+  --uninstall deletes only what it can prove this installer wrote: a versions/<ver>/
+  holding a regular $PROGRAM, <root>/bin/$PROGRAM when it carries this launcher's mark,
+  <root>/current as a regular file, its own scratch, and <root> itself once it is empty.
+  The name in <bin-dir> goes only when it is a symlink resolving inside <root>. 19 means
+  nothing there was written by this installer, so nothing was deleted; 20 means the
+  installation went but <root> still holds files it did not write, which are named and
+  left alone. Your configuration is not part of the installation: ~/.config/ccsio and the
+  ccsio provider in each harness's models.json were written by 'ccsio setup' and are not
+  removed, because this installer does not know where each harness reads.
 
 From the channel, read it first and then run it:
   curl -fsSL "\$CCSIO_CHANNEL/install.sh" -o install.sh
@@ -238,6 +270,17 @@ absolute() {
 	esac
 }
 
+note_dir_flag() {
+	# note_dir_flag <option> <value> — remember an option that was given an EMPTY value. Both
+	# spellings (--root "" and --root=) go through here, and that is the point: the first
+	# version of this guard covered the two-argument spelling only, and `--root "$VAR"` with
+	# VAR unset arrives as `--root=`, fell through to the default and deleted ~/.ccsio. A rule
+	# that has to be repeated per spelling is a rule that will be forgotten in one of them.
+	if [ -z "$2" ]; then
+		OPT_DIRS_EMPTY="${OPT_DIRS_EMPTY:+$OPT_DIRS_EMPTY }$1"
+	fi
+}
+
 parse_args() {
 	while [ "$#" -gt 0 ]; do
 		case $1 in
@@ -258,22 +301,30 @@ parse_args() {
 			OPT_LIST=1
 			shift
 			;;
+		--uninstall)
+			OPT_UNINSTALL=1
+			shift
+			;;
 		--root)
 			need_value "$1" "$#"
 			ROOT=$2
+			note_dir_flag --root "$ROOT"
 			shift 2
 			;;
 		--root=*)
 			ROOT=${1#*=}
+			note_dir_flag --root "$ROOT"
 			shift
 			;;
 		--bin-dir)
 			need_value "$1" "$#"
 			BIN_DIR=$2
+			note_dir_flag --bin-dir "$BIN_DIR"
 			shift 2
 			;;
 		--bin-dir=*)
 			BIN_DIR=${1#*=}
+			note_dir_flag --bin-dir "$BIN_DIR"
 			shift
 			;;
 		--)
@@ -287,6 +338,15 @@ parse_args() {
 	done
 	if [ -n "$OPT_VERSION" ] && ! valid_version "$OPT_VERSION"; then
 		die "$E_USAGE" "invalid --version value: $OPT_VERSION (a version is a number like 0.2.0, not a path)"
+	fi
+	# An empty value is not a value, and on a deleting run the difference between "$HOME/.ccsio"
+	# and "the default root" is somebody's installation: install may fall back, --uninstall
+	# does not. `--root "$VAR"` with VAR unset is the shape that reaches this.
+	if [ "$OPT_UNINSTALL" = 1 ] && [ -n "$OPT_DIRS_EMPTY" ]; then
+		die "$E_USAGE" "--uninstall got an empty value for $OPT_DIRS_EMPTY: this run deletes what it is pointed at and will not fall back to a default"
+	fi
+	if [ "$OPT_UNINSTALL" = 1 ] && { [ -n "$OPT_VERSION" ] || [ "$OPT_LIST" = 1 ]; }; then
+		die "$E_USAGE" "--uninstall removes an installation and takes no --version and no --list: it never reads the channel, so there is nothing to choose (--help lists the flags)"
 	fi
 }
 
@@ -676,9 +736,322 @@ detect_platform() {
 # install
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# removing an installation (S13, E13, Log L13)
+# ---------------------------------------------------------------------------
+
+real_dir() {
+	# real_dir <path> — a directory this script is allowed to look inside: it exists and it is
+	# NOT a symlink. Three independent verifications of E13 found the same defect three times,
+	# once per directory this installer creates (versions/, then tmp/, then bin/): a symlink
+	# wearing the name of something ours is somebody else's, and rm -rf through it empties a
+	# tree outside the root. Every "may I look inside" question goes through here, so the rule
+	# is one line instead of three chances to forget it.
+	[ -d "$1" ] && [ ! -L "$1" ]
+}
+
+launcher_is_ours() {
+	# launcher_is_ours <path> — the launcher this script writes is a REGULAR file carrying
+	# its own name in a comment. A symlink, or a file without that line, is somebody else's:
+	# removal gets the same treatment as installation, and names what it will not delete.
+	local path=$1
+	if ! real_dir "$ROOT/bin"; then
+		return 1
+	fi
+	if [ -L "$path" ] || [ ! -f "$path" ]; then
+		return 1
+	fi
+	grep -q 'written once by install.sh' "$path" 2>/dev/null
+}
+
+shim_into_root() {
+	# shim_into_root — <bin-dir>/$PROGRAM is a symlink whose target resolves inside <root>.
+	# The comparison is physical and only physical: a target spelled through the root and
+	# back out of it ("<root>/../elsewhere/ccsio") starts with the root as a STRING, so a
+	# prefix test on the string deletes somebody else's file, which is how the verifier of
+	# E13 broke the first version of this function. A target that cannot be read plainly, or
+	# cannot be resolved, proves nothing, and an unproven name is left alone: that is the
+	# only direction this function is allowed to be wrong in.
+	local shim=$BIN_DIR/$PROGRAM target canon_target canon_root
+	if [ ! -L "$shim" ]; then
+		return 1
+	fi
+	target=$(readlink -- "$shim") || return 1
+	case $target in
+	/*) ;;
+	*) target=$(dirname -- "$shim")/$target ;;
+	esac
+	case $target in
+	*/../* | */.. | */./* | */. ) return 1 ;;
+	esac
+	# An empty canonical root would turn the pattern below into "/*" and match every
+	# absolute target, so it is refused before it is used: a containment test that cannot be
+	# made is not evidence of containment. canon_dir cannot return empty today (it falls back
+	# to absolute), so this is the fail-closed floor rather than a live path — the cost of
+	# being wrong here is deleting somebody else's name on PATH.
+	canon_root=$(canon_dir "$ROOT")
+	if [ -z "$canon_root" ]; then
+		return 1
+	fi
+	canon_target=$(canon_dir "$(dirname -- "$target")")/$(basename -- "$target")
+	case $canon_target in
+	"$canon_root"/*) return 0 ;;
+	esac
+	return 1
+}
+
+dir_empty() {
+	# dir_empty <dir> — true when <dir> holds no entries at all, hidden ones included.
+	# Globs rather than ls or find: a name with a space or a newline in it still answers the
+	# question, and this script is not allowed to add a tool to answer it.
+	local p
+	if [ ! -d "$1" ]; then
+		return 1
+	fi
+	for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		if [ -e "$p" ] || [ -L "$p" ]; then
+			return 1
+		fi
+	done
+	return 0
+}
+
+looks_like_our_root() {
+	# looks_like_our_root — <root> holds something this installer demonstrably WROTE, judged
+	# on content and never on a name. "It is called ~/.ccsio" is not evidence, and neither is
+	# a directory called versions: the verifier of E13 destroyed a foreign directory that held
+	# nothing but an empty versions/ and a file called current. What counts is our launcher
+	# carrying its own mark, or a real version directory holding a regular $PROGRAM. A bare
+	# versions/, a lone current and a tmp/run.* shape prove nothing about who put them there.
+	local ver
+	if launcher_is_ours "$ROOT/bin/$PROGRAM"; then
+		return 0
+	fi
+	if ! real_dir "$ROOT/versions"; then
+		return 1
+	fi
+	for ver in "$ROOT"/versions/*; do
+		if [ -d "$ver" ] && [ ! -L "$ver" ] && [ -f "$ver/$PROGRAM" ] && [ ! -L "$ver/$PROGRAM" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+remove_entry() {
+	# remove_entry <path> — removes one path this script proved it wrote. Its exit status is
+	# read by the caller, which reports the path as a leftover: --uninstall documents 0, 2, 19
+	# and 20, and "rm: Permission denied" is not one of them. Every removal in this file goes
+	# through here for that reason, including the final one.
+	rm -rf -- "$1" 2>/dev/null
+}
+
+uninstall() {
+	# uninstall — S13. Removes the installation and nothing else: what it deletes is what it
+	# can prove this installer wrote, which after two rounds of independent verification means
+	# CONTENT (our launcher's mark, a version directory holding a regular binary) and never a
+	# name, a directory, or a shape that merely looks like ours. It runs before the channel is
+	# resolved and before the tools are checked: undoing an install has nothing left to verify,
+	# so a dead channel and a machine without OpenSSH cannot refuse it.
+	local shim=$BIN_DIR/$PROGRAM
+	local launcher=$ROOT/bin/$PROGRAM
+	local pointer=$ROOT/current
+	local left="" entries="" entry ver run inner
+
+	if [ ! -e "$ROOT" ] && [ ! -L "$ROOT" ]; then
+		if shim_into_root; then
+			if remove_entry "$shim"; then
+				say "removed $shim: the installation it pointed at was already gone"
+			else
+				die "$E_LEFTOVER" "there is no installation under $ROOT, but $shim could not be removed. It was left where it was."
+			fi
+		elif [ -e "$shim" ] || [ -L "$shim" ]; then
+			say "left alone: $shim is not a symlink into $ROOT, so it is not this installation's to delete"
+		fi
+		say "nothing to remove: there is no installation under $ROOT"
+		return 0
+	fi
+
+	if ! looks_like_our_root; then
+		die "$E_NOTROOT" "--uninstall $ROOT is not a ccsio installation: it holds no launcher this installer wrote and no version directory holding the $PROGRAM it wrote, so nothing in it is provably ours. Nothing was deleted."
+	fi
+
+	# The name goes first: a half-removed tree whose name is still on PATH is exactly the
+	# state that makes the next install fail with 18 for a reason nobody can see. When
+	# --bin-dir IS <root>/bin the name and the launcher are the same file, so it is handled
+	# once, below, as the launcher it is.
+	if [ "$shim" = "$launcher" ]; then
+		:
+	elif shim_into_root; then
+		if remove_entry "$shim"; then
+			say "removed $shim"
+		else
+			left="$left $shim"
+		fi
+	elif [ -e "$shim" ] || [ -L "$shim" ]; then
+		say "left alone: $shim does not point into $ROOT, so it is not this installation's to delete"
+	fi
+
+	# A version directory is ours only as a real directory holding a regular $PROGRAM. It is
+	# then emptied of that one file and removed only if nothing else was in it: rm -rf on a
+	# version directory would take a file somebody put there with it, and following a
+	# versions/ symlink would empty a directory outside the root altogether.
+	if [ -L "$ROOT/versions" ] || { [ -e "$ROOT/versions" ] && ! real_dir "$ROOT/versions"; }; then
+		left="$left $ROOT/versions"
+	elif real_dir "$ROOT/versions"; then
+		for ver in "$ROOT/versions"/* "$ROOT/versions"/.[!.]* "$ROOT/versions"/..?*; do
+			if [ ! -e "$ver" ] && [ ! -L "$ver" ]; then
+				continue
+			fi
+			if [ ! -d "$ver" ] || [ -L "$ver" ]; then
+				left="$left $ver"
+				continue
+			fi
+			if [ ! -f "$ver/$PROGRAM" ] || [ -L "$ver/$PROGRAM" ]; then
+				left="$left $ver"
+				continue
+			fi
+			if ! remove_entry "$ver/$PROGRAM"; then
+				left="$left $ver"
+				continue
+			fi
+			if dir_empty "$ver"; then
+				if remove_entry "$ver"; then
+					say "removed $ver"
+				else
+					left="$left $ver"
+				fi
+			else
+				left="$left $ver"
+			fi
+		done
+	fi
+
+	# bin/ is ours only as a real directory: a bin/ symlink is the third appearance of the
+	# same defect (after versions/ and tmp/), and this time it deleted a launcher that lived
+	# in somebody else's tree. The directory is named and everything inside it is untouched.
+	if [ -L "$ROOT/bin" ] || { [ -e "$ROOT/bin" ] && ! real_dir "$ROOT/bin"; }; then
+		left="$left $ROOT/bin"
+	elif real_dir "$ROOT/bin"; then
+		if [ -e "$launcher" ] || [ -L "$launcher" ]; then
+			if launcher_is_ours "$launcher"; then
+				if remove_entry "$launcher"; then
+					say "removed $launcher"
+				else
+					left="$left $launcher"
+				fi
+			else
+				left="$left $launcher"
+			fi
+		fi
+	fi
+
+	# The pointer is ours as the regular file this script writes: a symlink or a directory
+	# wearing that name is somebody else's, and it is named rather than deleted.
+	if [ -e "$pointer" ] || [ -L "$pointer" ]; then
+		if [ -f "$pointer" ] && [ ! -L "$pointer" ]; then
+			if remove_entry "$pointer"; then
+				say "removed $pointer"
+			else
+				left="$left $pointer"
+			fi
+		else
+			left="$left $pointer"
+		fi
+	fi
+
+	# The scratch is ours only inside a tmp/ that is a real directory: following a tmp/
+	# symlink with rm -rf is the same defect the versions loop refuses, and the verifier of
+	# E13 emptied a foreign tree through exactly that link.
+	if [ -L "$ROOT/tmp" ] || { [ -e "$ROOT/tmp" ] && ! real_dir "$ROOT/tmp"; }; then
+		left="$left $ROOT/tmp"
+	elif real_dir "$ROOT/tmp"; then
+		for run in "$ROOT"/tmp/run.*; do
+			if [ -e "$run" ] || [ -L "$run" ]; then
+				if ! remove_entry "$run"; then
+					left="$left $run"
+				fi
+			fi
+		done
+	fi
+	# set_current leaves <root>/.current.<pid> only if it died between the write and the
+	# rename, so the suffix this script owns is a number. Anything else wearing that prefix
+	# is a file somebody keeps and is named, not swept: a user's `.current.backup` was
+	# deleted by the version that trusted the prefix alone.
+	for run in "$ROOT"/.current.*; do
+		if [ ! -e "$run" ] && [ ! -L "$run" ]; then
+			continue
+		fi
+		case ${run##*.} in
+		'' | *[!0-9]*)
+			left="$left $run"
+			;;
+		*)
+			if ! remove_entry "$run"; then
+				left="$left $run"
+			fi
+			;;
+		esac
+	done
+
+	# What is left inside bin/ and tmp/ is named, not assumed away: removing the root is only
+	# safe once nothing foreign is still standing in it, and "the scaffold is empty by now" is
+	# exactly the assumption a deletion is allowed to be wrong about once. versions/ and the
+	# pointer are scanned by their own branches above, which report each survivor once.
+	for entry in "$ROOT/bin" "$ROOT/tmp"; do
+		if ! real_dir "$entry"; then
+			continue
+		fi
+		for inner in "$entry"/* "$entry"/.[!.]* "$entry"/..?*; do
+			# The launcher is classified by its own branch above (ours: removed; not ours:
+			# already in `left`), so it is not reported twice here. A hand-rewritten launcher
+			# is exactly the shape E12 documents, and its report line read twice.
+			if [ "$inner" = "$launcher" ]; then
+				continue
+			fi
+			if [ -e "$inner" ] || [ -L "$inner" ]; then
+				left="$left $inner"
+			fi
+		done
+	done
+	for entry in "$ROOT"/* "$ROOT"/.[!.]* "$ROOT"/..?*; do
+		if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+			continue
+		fi
+		# Each of these four is classified by its own branch above: removed when it was ours,
+		# named in `left` when it was not (including a FILE wearing one of these names, which
+		# is somebody else's and used to be deleted without ever being named). Skipped here so
+		# nothing is reported twice.
+		case $entry in
+		"$ROOT/bin" | "$ROOT/tmp" | "$ROOT/versions" | "$ROOT/current") continue ;;
+		"$ROOT"/.current.*) continue ;;
+		esac
+		entries="$entries $entry"
+	done
+	if [ -n "$left" ] || [ -n "$entries" ]; then
+		die "$E_LEFTOVER" "removed what this installer wrote, but $ROOT still holds what it did not write:$left$entries. Those files were left alone."
+	fi
+	if [ -L "$ROOT" ]; then
+		say "note: $ROOT is a symlink; this removes the link and everything this installer wrote in the directory it points at, leaving that directory's empty folders behind"
+	fi
+	if ! remove_entry "$ROOT"; then
+		die "$E_LEFTOVER" "removed everything this installer wrote inside $ROOT, but the root itself could not be deleted (rm refuses some paths, '.' and '/' among them). Nothing else was touched."
+	fi
+
+	say "removed $ROOT"
+	say "not removed, because this installer never wrote it: your ccsio configuration"
+	say "  ~/.config/ccsio holds the stored key and region, and each harness's models.json holds a ccsio provider"
+	say "  'ccsio setup' wrote those, and this script does not know where each harness reads"
+	return 0
+}
+
 main() {
 	parse_args "$@"
 	resolve_dirs
+	if [ "$OPT_UNINSTALL" = 1 ]; then
+		uninstall
+		return 0
+	fi
 	resolve_channel
 	check_tools
 
@@ -785,6 +1158,21 @@ pick_artifact() {
 	chmod 0755 "$binary"
 
 	say "verified: sha256 $got for $file"
+
+	# S14: the signature says which bytes the channel published, and the sha256 says these
+	# are those bytes. Neither says the build is the version its own number claims, which is
+	# a question only the build can answer: ask it here, before a byte moves, so a refusal
+	# still writes nothing. The answer counts only if the run succeeded and the version is a
+	# token in it: an error message may mention the version in a path, and "0.2.01" is not
+	# "0.2.0".
+	local said status=0
+	said=$(answers "$binary") || status=$?
+	if [ "$status" != 0 ] || ! says_version "$said"; then
+		[ -n "$said" ] || said='(running it answered nothing)'
+		die "$E_REPORTS" "the $PROGRAM in $file does not report $VERSION: it answered \"$said\" and exited $status, so this is not the build the verified manifest declares (exit 21: nothing was installed)"
+	fi
+	say "verified: the $PROGRAM in $file reports $VERSION when run"
+
 	install_version "$binary"
 }
 
@@ -944,18 +1332,36 @@ what_it_reports() {
 	# refusal says what the user would actually run. Its exit status is not read, on purpose:
 	# the question is what it prints, not whether it liked the argument. Running it is not a
 	# side effect this script invented; it is what typing the name does.
-	local path=$1 line
-	line=$(
-		{
-			if command -v timeout >/dev/null 2>&1; then
-				timeout 5 "$path" --version
-			else
-				"$path" --version
-			fi
-		} 2>&1 | sed -n '1p'
-	) || true
+	local line
+	line=$(answers "$1") || true
 	[ -n "$line" ] || line='(it printed nothing for --version)'
 	printf '%s\n' "$line"
+}
+
+answers() {
+	# answers <path> — the first line this file printed, and its exit status. S14 reads that
+	# as an answer, so the status counts: a file that could not run did not answer, and an
+	# error message is not a version. Stderr is merged because a refusal should say what the
+	# failure said, and the status is what tells the two apart.
+	local path=$1 out status=0
+	if command -v timeout >/dev/null 2>&1; then
+		out=$(timeout 5 "$path" --version 2>&1) || status=$?
+	else
+		out=$("$path" --version 2>&1) || status=$?
+	fi
+	printf '%s\n' "$out" | sed -n '1p'
+	return "$status"
+}
+
+says_version() {
+	# says_version <what a build printed> — is $VERSION a whole token in that answer, or only
+	# a piece of a longer number? "0.2.01" and "10.2.0" both contain 0.2.0 and neither is
+	# 0.2.0. The boundary is the charset valid_version allows, so a version this script will
+	# write and a version it will accept in an answer cannot drift apart.
+	case " $1 " in
+	*[!0-9A-Za-z._+-]"$VERSION"[!0-9A-Za-z._+-]*) return 0 ;;
+	esac
+	return 1
 }
 
 shadowed() {
@@ -991,6 +1397,26 @@ not_this_build() {
 	say "  then re-run this installer, and check with: command -v $PROGRAM"
 	say "  install.sh will not delete or overwrite $launcher: it is not ours to touch"
 	die "$E_SHADOW" "$PROGRAM resolves to a build this run did not install: $ends is not the $PROGRAM this installer just wrote (exit 18: the files are installed, the name is not)"
+}
+
+name_answers_another_build() {
+	# name_answers_another_build <the name this run wrote> <what it answered> <its status> —
+	# S14: the files are on disk, so ask the name the user is about to type what it answers.
+	# S12 compares chain shapes, and a launcher written by hand is a regular file that reaches
+	# whatever somebody wrote into it, so the shape is not evidence about what runs. Same
+	# exit code as a foreign winner, because it is the same broken promise, and the same
+	# fix: the file lives inside the install root, and the command that repairs it is the
+	# one that removes it so the next run writes its own launcher. Said of the file this run
+	# wrote, not of the PATH: the check runs even when $BIN_DIR is off PATH, because the name
+	# was written anyway and it is what the user gets the moment they add the directory.
+	local shim=$1 said=$2 status=$3 launcher=$ROOT/bin/$PROGRAM
+	say "the name this install wrote does not reach the version it installed:"
+	say "  $shim answers:  $said (exit $status)"
+	say "  this install wrote: $ROOT/versions/$VERSION/$PROGRAM, which reports $VERSION"
+	say "  to fix it, run:      rm -- \"$launcher\""
+	say "  then re-run this installer, and check with: command -v $PROGRAM"
+	say "  install.sh will not delete or overwrite $launcher: it is not ours to touch"
+	die "$E_SHADOW" "the name $shim does not reach the $PROGRAM this installer just installed: it answered \"$said\" and exited $status, not $VERSION (exit 18: the files are installed, the name is not)"
 }
 
 install_version() {
@@ -1048,6 +1474,14 @@ install_version() {
 
 	say "$PROGRAM $VERSION is current ($ROOT/current holds the number; installed versions live in $ROOT/versions)"
 	check_name_on_path
+
+	# S14, second half: the shape of the chain was compared above; now ask the name.
+	local said status=0
+	said=$(answers "$shim") || status=$?
+	if [ "$status" != 0 ] || ! says_version "$said"; then
+		[ -n "$said" ] || said='(running it answered nothing)'
+		name_answers_another_build "$shim" "$said" "$status"
+	fi
 }
 
 set_current() {
