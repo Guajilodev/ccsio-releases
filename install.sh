@@ -110,6 +110,9 @@ SIG_FILE=""
 VERSION=""
 OS=""
 ARCH=""
+PROBE_TICKS=50 # answers(): a five-second deadline counted here, not delegated to `timeout`
+SAID=''        # answers_this_version(): what the last probe answered
+SAID_STATUS=0  # answers_this_version(): and how it exited
 
 say() { printf 'install: %s\n' "$*" >&2; }
 
@@ -398,7 +401,7 @@ resolve_channel() {
 
 check_tools() {
 	local name
-	for name in ssh-keygen tar awk sed grep mktemp cp mv ln rm mkdir chmod cat find cmp readlink tr uname basename dirname; do
+	for name in ssh-keygen tar awk sed grep mktemp cp mv ln rm mkdir chmod cat find cmp readlink tr uname basename dirname sleep; do
 		command -v "$name" >/dev/null 2>&1 ||
 			die "$E_TOOL" "$name is required by install.sh and was not found in PATH"
 	done
@@ -1166,10 +1169,8 @@ pick_artifact() {
 	# token in it: an error message may mention the version in a path, and "0.2.01" is not
 	# "0.2.0".
 	local said status=0
-	said=$(answers "$binary") || status=$?
-	if [ "$status" != 0 ] || ! says_version "$said"; then
-		[ -n "$said" ] || said='(running it answered nothing)'
-		die "$E_REPORTS" "the $PROGRAM in $file does not report $VERSION: it answered \"$said\" and exited $status, so this is not the build the verified manifest declares (exit 21: nothing was installed)"
+	if ! answers_this_version "$binary"; then
+		die "$E_REPORTS" "the $PROGRAM in $file does not report $VERSION: it answered \"$SAID\" and exited $SAID_STATUS, so this is not the build the verified manifest declares (exit 21: nothing was installed)"
 	fi
 	say "verified: the $PROGRAM in $file reports $VERSION when run"
 
@@ -1342,15 +1343,54 @@ answers() {
 	# answers <path> — the first line this file printed, and its exit status. S14 reads that
 	# as an answer, so the status counts: a file that could not run did not answer, and an
 	# error message is not a version. Stderr is merged because a refusal should say what the
-	# failure said, and the status is what tells the two apart.
-	local path=$1 out status=0
-	if command -v timeout >/dev/null 2>&1; then
-		out=$(timeout 5 "$path" --version 2>&1) || status=$?
-	else
-		out=$("$path" --version 2>&1) || status=$?
-	fi
+	# failure said.
+	#
+	# The deadline is counted here instead of trusting `timeout`, which is a GNU tool macOS
+	# does not ship: the probe runs on every install now, so a build that hangs on --version
+	# must not be able to hold the installer on any machine (R3-01, R4-unbounded-probe). The
+	# probe leaves a code file when it finishes, because `kill -0` keeps answering for a child
+	# nobody has reaped yet — polling for the file is what tells "still running" from "done".
+	local path=$1 out status=0 file code pid ticks=0
+	file=$WORK/probe.$$.out
+	code=$WORK/probe.$$.code
+	rm -f "$file" "$code"
+	("$path" --version >"$file" 2>&1; printf '%s\n' "$?" >"$code") &
+	pid=$!
+	while [ ! -f "$code" ]; do
+		ticks=$((ticks + 1))
+		if [ "$ticks" -ge "$PROBE_TICKS" ]; then
+			kill -TERM "$pid" 2>/dev/null || true
+			kill -KILL "$pid" 2>/dev/null || true
+			wait "$pid" 2>/dev/null || true
+			rm -f "$file" "$code"
+			printf '%s\n' '(it did not answer within five seconds)'
+			return 124
+		fi
+		sleep 0.1
+	done
+	wait "$pid" 2>/dev/null || true
+	status=$(cat "$code")
+	out=$(cat "$file" 2>/dev/null || true)
+	rm -f "$file" "$code"
 	printf '%s\n' "$out" | sed -n '1p'
 	return "$status"
+}
+
+answers_this_version() {
+	# answers_this_version <path> — S14's one question, asked in two moments: does running
+	# this answer with $VERSION? It sets SAID and SAID_STATUS for the refusal that follows, so
+	# pick_artifact and install_version differ in what they say, never in what counts as an
+	# answer. Two copies of this sequence is how the substring bug survived in cmd/update.go
+	# long enough to become E15.
+	SAID=''
+	SAID_STATUS=0
+	SAID=$(answers "$1") || SAID_STATUS=$?
+	[ "$SAID_STATUS" = 0 ] || return 1
+	if [ -z "$SAID" ]; then
+		SAID='(running it answered nothing)'
+		return 1
+	fi
+	says_version "$SAID"
 }
 
 says_version() {
@@ -1476,11 +1516,8 @@ install_version() {
 	check_name_on_path
 
 	# S14, second half: the shape of the chain was compared above; now ask the name.
-	local said status=0
-	said=$(answers "$shim") || status=$?
-	if [ "$status" != 0 ] || ! says_version "$said"; then
-		[ -n "$said" ] || said='(running it answered nothing)'
-		name_answers_another_build "$shim" "$said" "$status"
+	if ! answers_this_version "$shim"; then
+		name_answers_another_build "$shim" "$SAID" "$SAID_STATUS"
 	fi
 }
 
